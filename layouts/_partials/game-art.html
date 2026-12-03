@@ -2,7 +2,8 @@
        HTG mark). The art is the game's own image from assets/games/ when it has one, else its
        Steam library hero, which has no logo. Newer games keep their art at hashed URLs, so the
        store API (IStoreBrowseService, no key needed) is asked where it is. The query always names
-       every game in data/games.yaml, so Hugo fetches it once per build however many pages ask.
+       every game in data/games.yaml that has a steam_appid, so Hugo fetches it once per build
+       however many pages ask.
        Everything is fetched at build time and served from this site, so the CSP stays
        img-src 'self'. A failed fetch fails the build rather than shipping a broken card. */ -}}
 {{- $g := . -}}
