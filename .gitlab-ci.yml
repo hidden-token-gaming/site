@@ -1,0 +1,136 @@
+# CI on the maintainer's GitLab, on its runner machines: Ubuntu 24.04 VMs, the shell executor,
+# Podman. No job names a runner tag, so they run on the default pool. It does nothing on GitHub; it
+# is here first so the repository arrives on GitLab with a pipeline that already passes. The checks
+# and the deploy are the ones .github/workflows runs on GitHub's runners:
+#
+#   markdown   markdownlint-cli2 over the repository (.markdownlint-cli2.yaml), from its container
+#              image pinned by digest: lint.yml's markdown job
+#   functions  node --test over the join page's Function: its copy of the site-wide headers must
+#              match static/_headers word for word (site#33): lint.yml's functions job
+#   site       hugo --gc --minify --panicOnWarning in US Central (the events page's times), then
+#              lychee over the built site (internal links and anchors, offline); the built site is
+#              the job's artifact
+#   deploy     the built site and functions/ to the Cloudflare Pages project `hiddentoken` with
+#              wrangler: `main` to production, a merge request's branch to its preview. With
+#              CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID unset (project CI/CD variables), it
+#              builds and checks and says it did not deploy, as the GitHub job did without its
+#              secret. Never for the dependency bot's merge requests
+#
+# A pipeline schedule on `main` every six hours (17 */6 * * *, as site.yml's cron) rebuilds and
+# deploys the site, so a newly scheduled session on Muster's calendar reaches the events page
+# within a quarter day (site#20); it runs only site and deploy.
+#
+# And, in merge request pipelines, the two rules from the framework's hub: a Conventional title,
+# and a CHANGELOG.md entry unless the merge request carries the no-changelog label.
+#
+# Hugo, lychee and Node are fetched once per runner machine, each checked against its published
+# SHA-256, and kept in the runner's home; wrangler is installed at the version pinned here.
+
+include:
+  - project: mkzsystems/pm-framework
+    ref: main
+    file: ci/policy.yml
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+stages: [test, deploy]
+
+variables:
+  HUGO_VERSION: "0.162.1"
+  HUGO_SHA256: "4bfcdb092d0306586f1b72e5687787ead053faab2d71f09951d3c5fecde66873"
+  LYCHEE_VERSION: "0.24.2"
+  LYCHEE_SHA256: "1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a"
+  MARKDOWNLINT_IMAGE: "docker.io/davidanson/markdownlint-cli2:v0.24.2@sha256:a61f8c7bb69b952dfa92c6697a953a3373c6982fb92300d9880d85cfcacd4883"
+  # From SHASUMS256.txt for the release (node-v24.22.3-linux-x64.tar.xz).
+  NODE_VERSION: "24.22.3"
+  NODE_SHA256: "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb"
+  WRANGLER_VERSION: "4.175.0"
+  PAGES_PROJECT: "hiddentoken"
+
+# The checks of the code itself: not on the six-hourly rebuild, which changes no file.
+.checks:
+  stage: test
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - when: on_success
+
+.node:
+  before_script:
+    - |
+      d="$HOME/.local/node/$NODE_VERSION"
+      if [ ! -x "$d/bin/node" ]; then
+        t="$(mktemp)"
+        curl -fsSLo "$t" "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"
+        echo "$NODE_SHA256  $t" | sha256sum -c -
+        mkdir -p "$d" && tar -xJf "$t" -C "$d" --strip-components=1 && rm -f "$t"
+      fi
+      export PATH="$d/bin:$PATH"
+    - node --version
+
+markdown:
+  extends: .checks
+  script:
+    - podman run --rm -v "$CI_PROJECT_DIR:/workdir:ro" "$MARKDOWNLINT_IMAGE"
+
+functions:
+  extends: [.checks, .node]
+  script:
+    - node --test functions/headers.test.mjs
+
+site:
+  stage: test
+  variables:
+    TZ: America/Chicago # the events page's times are US Central (layouts/_partials/local-time.html)
+  before_script:
+    - |
+      fetch() {
+        name="$1"; version="$2"; sum="$3"; url="$4"; strip="$5"
+        dir="$HOME/.local/$name/$version"
+        if [ ! -x "$dir/$name" ]; then
+          tmp="$(mktemp)"
+          curl -fsSLo "$tmp" "$url"
+          echo "$sum  $tmp" | sha256sum -c -
+          mkdir -p "$dir" && tar -xzf "$tmp" -C "$dir" --strip-components="$strip" && rm -f "$tmp"
+        fi
+        export PATH="$dir:$PATH"
+      }
+      fetch hugo "$HUGO_VERSION" "$HUGO_SHA256" "https://github.com/gohugoio/hugo/releases/download/v${HUGO_VERSION}/hugo_${HUGO_VERSION}_linux-amd64.tar.gz" 0
+      fetch lychee "$LYCHEE_VERSION" "$LYCHEE_SHA256" "https://github.com/lycheeverse/lychee/releases/download/lychee-v${LYCHEE_VERSION}/lychee-x86_64-unknown-linux-gnu.tar.gz" 1
+    - hugo version
+    - lychee --version
+  script:
+    - hugo --gc --minify --panicOnWarning
+    - lychee --offline --include-fragments --index-files index.html --root-dir "$CI_PROJECT_DIR/public" --no-progress 'public/**/*.html'
+  artifacts:
+    paths: [public]
+    expire_in: 7 days
+
+deploy:
+  stage: deploy
+  extends: .node
+  needs: [site]
+  # One deploy at a time per branch; a newer pipeline's deploy waits rather than racing.
+  resource_group: pages-$CI_COMMIT_REF_SLUG
+  # Not for the dependency bot's merge requests (GitHub's job skipped Dependabot's the same way): a
+  # bot's branch never runs wrangler with the token.
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $GITLAB_USER_LOGIN == "renovate-bot"
+      when: never
+    - when: on_success
+  # wrangler uploads ./functions (from the checkout) beside the built site (site#33).
+  script:
+    - |
+      if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+        echo "CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not set: built and checked, not deployed."
+        exit 0
+      fi
+      branch="${CI_MERGE_REQUEST_SOURCE_BRANCH_NAME:-$CI_COMMIT_BRANCH}"
+      w="$HOME/.local/wrangler/$WRANGLER_VERSION"
+      [ -x "$w/node_modules/.bin/wrangler" ] || npm install --prefix "$w" --no-save --no-audit --no-fund "wrangler@$WRANGLER_VERSION"
+      "$w/node_modules/.bin/wrangler" --version
+      "$w/node_modules/.bin/wrangler" pages deploy public --project-name="$PAGES_PROJECT" --branch="$branch" --commit-dirty=true

@@ -63,3 +63,13 @@ summary. It needs the `CLOUDFLARE_PAGES_TOKEN` secret (Pages edit only) and the
 `CLOUDFLARE_ACCOUNT_ID` variable. The Pages project, domain and DNS are OpenTofu in
 [`deploy`](https://github.com/hidden-token-gaming/deploy) (`tofu/cloudflare/`). `lint.yml` runs
 markdownlint. Dependabot keeps the workflow actions current.
+
+The site is moving to the maintainer's GitLab with HTG's other repositories. `.gitlab-ci.yml`
+runs the same checks there: `markdown`, `functions` (the join page's headers test), `site` (the
+checksum-pinned Hugo build, then lychee) and `deploy` (Wrangler: `main` to production, a merge
+request's branch to a preview; never for the dependency bot's merge requests). The deploy reads two
+project CI/CD variables, `CLOUDFLARE_API_TOKEN` (Pages edit only; masked and hidden) and
+`CLOUDFLARE_ACCOUNT_ID`; without them it builds, checks, and says it did not deploy. A pipeline
+schedule on `main` every six hours rebuilds and deploys for the events page. A merge request also
+gets the framework's two rules (a Conventional title, a CHANGELOG entry). On GitHub the file does
+nothing.
